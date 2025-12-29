@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Conversor YouCom XML para Feed</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f4f9; padding: 20px; color: #333; }
+        .container { max-width: 800px; margin: 0 auto; background: white; padding: 30px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        h1 { color: #2c3e50; text-align: center; }
+        .upload-section { border: 2px dashed #3498db; padding: 40px; text-align: center; margin-bottom: 20px; border-radius: 6px; transition: 0.3s; }
+        .upload-section:hover { background-color: #f0f8ff; border-color: #2980b9; }
+        input[type="file"] { display: none; }
+        .btn { background-color: #3498db; color: white; padding: 10px 20px; border: none; border-radius: 4px; cursor: pointer; font-size: 16px; margin: 5px; }
+        .btn:hover { background-color: #2980b9; }
+        .btn:disabled { background-color: #bdc3c7; cursor: not-allowed; }
+        .btn-download { background-color: #27ae60; display: none; text-decoration: none; display: inline-block; margin-top: 10px; }
+        .btn-download:hover { background-color: #219150; }
+        #status { margin-top: 20px; font-weight: bold; }
+        .download-area { margin-top: 20px; display: flex; flex-direction: column; gap: 10px; }
+        .hidden { display: none; }
+        pre { background: #eee; padding: 10px; border-radius: 4px; overflow-x: auto; font-size: 12px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>Conversor de Catálogo XML</h1>
+    <p>Selecione o arquivo <strong>.xml</strong> para gerar os arquivos no formato Feed Full</p>
+
+    <div class="upload-section" id="dropZone">
+        <label for="fileInput" class="btn">Selecionar Arquivo XML</label>
+        <input type="file" id="fileInput" accept=".xml">
+        <p style="margin-top: 10px; font-size: 0.9em; color: #777;">ou arraste o arquivo aqui</p>
+    </div>
+
+    <div id="status"></div>
+
+    <div id="downloadSection" class="download-area hidden">
+        <h3>Arquivos Gerados:</h3>
+        <a id="linkCategory" class="btn btn-download">Baixar category_full.txt</a>
+        <a id="linkProdCat" class="btn btn-download">Baixar product_in_category.txt</a>
+        <a id="linkProdFull" class="btn btn-download">Baixar product_full.txt</a>
+        <a id="linkProdAttr" class="btn btn-download">Baixar product_attribute.txt</a>
+    </div>
+</div>
+
+<script>
+    const fileInput = document.getElementById('fileInput');
+    const statusDiv = document.getElementById('status');
+    const downloadSection = document.getElementById('downloadSection');
+
+    fileInput.addEventListener('change', handleFileSelect, false);
+
+    function handleFileSelect(evt) {
+        const file = evt.target.files[0];
+        if (!file) return;
+
+        statusDiv.textContent = "Lendo arquivo...";
+        const reader = new FileReader();
+        reader.onload = function(e) {
+            const xmlContent = e.target.result;
+            processXML(xmlContent);
+        };
+        reader.readAsText(file);
+    }
+
+    function processXML(xmlString) {
+        statusDiv.textContent = "Processando XML...";
+        
+        try {
+            const parser = new DOMParser();
+            const xmlDoc = parser.parseFromString(xmlString, "text/xml");
+            
+            const items = xmlDoc.getElementsByTagName('item');
+            
+            const categoriesMap = new Map(); // id -> {parent, name, slug}
+            const productCategories = []; // {catId, prodId}
+            const productsFull = [];
+            const productAttributes = [];
+            const allSpecKeys = new Set(); // Para coletar todas as colunas de atributos possíveis (ex: Cor, Tamanho)
+
+            const today = new Date().toISOString().split('T')[0];
+
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+
+                // --- Extração de Dados Básicos ---
+                // Helper para pegar valor de tag com namespace (g:id, etc)
+                const getTagVal = (tagName) => {
+                    const el = item.getElementsByTagName(tagName)[0];
+                    return el ? el.textContent.trim() : '';
+                };
+
+                // ID do Produto
+                let prodId = getTagVal('g:id');
+                if(!prodId) prodId = getTagVal('id'); // Fallback
+
+                // Preço
+                let price = getTagVal('g:price').replace(' BRL', '').replace(',', '.').trim();
+                let salePrice = getTagVal('g:sale_price').replace(' BRL', '').replace(',', '.').trim();
+                
+                // Imagem (procura a imagem marcada como 'default' ou pega a primeira)
+                let imageUrl = '';
+                const cImages = item.getElementsByTagName('c:image');
+                for(let img of cImages) {
+                    if(img.getAttribute('c:id') === 'default') {
+                        imageUrl = img.textContent.trim();
+                        break;
+                    }
+                }
+                if(!imageUrl && cImages.length > 0) imageUrl = cImages[0].textContent.trim();
+                // Fallback para g:image_link se c:image falhar
+                if(!imageUrl) imageUrl = getTagVal('g:image_link');
+
+                const title = getTagVal('title').replace(/\|/g, '-'); // Remove pipes do título para não quebrar CSV
+                const link = getTagVal('link');
+                const startPrice = getTagVal('g:NewFrom') || today; // Data de início
+
+                // --- 1. Processar Categorias ---
+                const cats = item.getElementsByTagName('c:category');
+                for(let c of cats) {
+                    const cId = c.getAttribute('c:id');
+                    const cParent = c.getAttribute('c:parentId') || '';
+                    const cName = c.textContent.trim().replace(/\|/g, '-');
+                    
+                    // Salvar Categoria se não existir
+                    if (!categoriesMap.has(cId)) {
+                        categoriesMap.set(cId, {
+                            id: cId,
+                            parent: cParent,
+                            name: cName,
+                            link: '/t/' + slugify(cName) // Gera url amigável
+                        });
+                    }
+
+                    // Vínculo Produto x Categoria
+                    productCategories.push({
+                        catId: cId,
+                        prodId: prodId
+                    });
+                }
+
+                // --- 2. Processar Atributos (Specs) ---
+                const specs = item.getElementsByTagName('c:spec');
+                const currentAttr = { product_id: prodId };
+                
+                for(let s of specs) {
+                    const sId = s.getAttribute('c:id'); // Ex: Cor, Tamanho
+                    const sVal = s.textContent.trim().replace(/\|/g, '/');
+                    
+                    // Adicionar à lista global de colunas
+                    const headerKey = 'attribute.' + sId; 
+                    allSpecKeys.add(headerKey);
+                    
+                    currentAttr[headerKey] = sVal;
+                }
+                productAttributes.push(currentAttr);
+
+                // --- 3. Dados do Produto Full ---
+                productsFull.push({
+                    product_id: prodId,
+                    name: title,
+                    price: price,
+                    recommendable: 'true', // Default
+                    image_url: imageUrl,
+                    link_url: link,
+                    sale_price: salePrice === price ? '' : salePrice, // Só preenche sale se for diferente
+                    start_price: startPrice
+                });
+            }
+
+            // --- GERAÇÃO DOS ARQUIVOS (Strings) ---
+
+            // 1. Category Full
+            let catContent = "category_id|parent_id|name|category_link_url\n";
+            categoriesMap.forEach(cat => {
+                catContent += `${cat.id}|${cat.parent}|${cat.name}|${cat.link}\n`;
+            });
+
+            // 2. Product In Category
+            let prodCatContent = "category_id|product_id\n";
+            productCategories.forEach(pc => {
+                prodCatContent += `${pc.catId}|${pc.prodId}\n`;
+            });
+
+            // 3. Product Full
+            let prodFullContent = "product_id|name|price|recommendable|image_url|link_url|sale_price|start_price\n";
+            productsFull.forEach(p => {
+                prodFullContent += `${p.product_id}|${p.name}|${p.price}|${p.recommendable}|${p.image_url}|${p.link_url}|${p.sale_price}|${p.start_price}\n`;
+            });
+
+            // 4. Product Attribute (Dinâmico)
+            // Convertendo Set para Array para garantir ordem das colunas
+            const attrHeaders = Array.from(allSpecKeys);
+            // Cabeçalho: product_id + atributos dinâmicos encontrados
+            let prodAttrContent = "product_id|" + attrHeaders.join('|') + "\n";
+            
+            productAttributes.forEach(attr => {
+                const row = [attr.product_id];
+                attrHeaders.forEach(key => {
+                    row.push(attr[key] || ''); // Se o produto não tiver aquele atributo, deixa vazio
+                });
+                prodAttrContent += row.join('|') + "\n";
+            });
+
+            // --- Criar Links de Download ---
+            createDownloadLink('linkCategory', catContent, `category_full_youcom.com.br_${today}.txt`);
+            createDownloadLink('linkProdCat', prodCatContent, `product_in_category_youcom.com.br_${today}.txt`);
+            createDownloadLink('linkProdFull', prodFullContent, `product_full_youcom.com.br_${today}.txt`);
+            createDownloadLink('linkProdAttr', prodAttrContent, `product_attribute_youcom.com.br_${today}.txt`);
+
+            statusDiv.textContent = "Conversão concluída com sucesso! Baixe os arquivos abaixo.";
+            downloadSection.classList.remove('hidden');
+
+        } catch (e) {
+            console.error(e);
+            statusDiv.textContent = "Erro ao processar o XML. Verifique o formato do arquivo.";
+        }
+    }
+
+    function slugify(text) {
+        return text.toString().toLowerCase()
+            .replace(/\s+/g, '-')           // Spaces to -
+            .replace(/[^\w\-]+/g, '')       // Remove non-word chars
+            .replace(/\-\-+/g, '-')         // Replace multiple - with single -
+            .replace(/^-+/, '')             // Trim - from start of text
+            .replace(/-+$/, '');            // Trim - from end of text
+    }
+
+    function createDownloadLink(elementId, content, filename) {
+        const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.getElementById(elementId);
+        link.href = url;
+        link.download = filename;
+        link.style.display = 'block'; // Mostra o botão
+    }
+</script>
+
+</body>
+</html>
